@@ -203,6 +203,11 @@ export {
   autoBatchEnhancer,
 } from './autoBatchEnhancer'
 export type { AutoBatchOptions } from './autoBatchEnhancer'
+export {
+  ATOMIC_BATCH_ROLLBACK,
+  atomicBatchEnhancer,
+} from './atomicBatchEnhancer'
+export type { AtomicBatchStore } from './atomicBatchEnhancer'
 
 export { combineSlices } from './combineSlices'
 
