@@ -49,6 +49,22 @@ export function insert<T>(
   return sortedItems
 }
 
+function getInsertionRanks(
+  entities: Record<EntityId, unknown>,
+): Map<string, number> {
+  const ranks = new Map<string, number>()
+  let rank = 0
+
+  // The property order of `entities` is the order in which entries were
+  // inserted. A stable sort of `Object.values(entities)` therefore breaks
+  // ties by that same order.
+  for (const id of Object.keys(entities)) {
+    ranks.set(id, rank++)
+  }
+
+  return ranks
+}
+
 export function createSortedStateAdapter<T, Id extends EntityId>(
   selectId: IdSelector<T, Id>,
   comparer: Comparer<T>,
@@ -57,6 +73,79 @@ export function createSortedStateAdapter<T, Id extends EntityId>(
 
   const { removeOne, removeMany, removeAll } =
     createUnsortedStateAdapter(selectId)
+
+  function findInsertIndexById(
+    ids: Id[],
+    item: T,
+    entities: Record<Id, T>,
+    comparisonFunction: Comparer<T>,
+  ): number {
+    let lowIndex = 0
+    let highIndex = ids.length
+
+    while (lowIndex < highIndex) {
+      const middleIndex = (lowIndex + highIndex) >>> 1
+      const currentItem = entities[ids[middleIndex]]
+      const res = comparisonFunction(item, currentItem)
+      if (res >= 0) {
+        lowIndex = middleIndex + 1
+      } else {
+        highIndex = middleIndex
+      }
+    }
+
+    return lowIndex
+  }
+
+  function findInsertIndexByIdWithRank(
+    ids: Id[],
+    item: T,
+    entities: Record<Id, T>,
+    ranks: Map<string, number>,
+    comparisonFunction: Comparer<T>,
+  ): number {
+    const itemId = selectId(item)
+    const itemRank = ranks.get(String(itemId))
+    let lowIndex = 0
+    let highIndex = ids.length
+
+    while (lowIndex < highIndex) {
+      const middleIndex = (lowIndex + highIndex) >>> 1
+      const currentId = ids[middleIndex]
+      const currentItem = entities[currentId]
+      let res = comparisonFunction(item, currentItem)
+
+      if (res === 0) {
+        const currentRank = ranks.get(String(currentId))
+        if (currentRank !== undefined && itemRank !== undefined) {
+          // Ties are broken by the order in which entries were inserted, so
+          // that the result is identical to a stable full-table sort.
+          res = itemRank - currentRank
+        }
+      }
+
+      if (res >= 0) {
+        lowIndex = middleIndex + 1
+      } else {
+        highIndex = middleIndex
+      }
+    }
+
+    return lowIndex
+  }
+
+  function insertById(
+    ids: Id[],
+    item: T,
+    entities: Record<Id, T>,
+    ranks?: Map<string, number>,
+  ): void {
+    const insertAtIndex = ranks
+      ? findInsertIndexByIdWithRank(ids, item, entities, ranks, comparer)
+      : findInsertIndexById(ids, item, entities, comparer)
+
+    ids.splice(insertAtIndex, 0, selectId(item))
+  }
 
   function addOneMutably(entity: T, state: R): void {
     return addManyMutably([entity], state)
@@ -80,9 +169,30 @@ export function createSortedStateAdapter<T, Id extends EntityId>(
       return !existingKeys.has(modelId) && notAdded
     })
 
-    if (models.length !== 0) {
-      mergeFunction(state, models)
+    if (models.length === 0) {
+      return
     }
+
+    const currentIds = getCurrent(state.ids as Id[])
+    const stateEntities = state.entities as Record<Id, T>
+
+    for (const item of models) {
+      stateEntities[selectIdValue(item, selectId)] = item
+    }
+
+    if (currentIds.length === 0) {
+      state.ids = models
+        .slice()
+        .sort(comparer)
+        .map((item) => selectId(item))
+      return
+    }
+
+    const newIds = currentIds.slice()
+    for (const item of models) {
+      insertById(newIds, item, stateEntities)
+    }
+    state.ids = newIds
   }
 
   function setOneMutably(entity: T, state: R): void {
@@ -93,17 +203,51 @@ export function createSortedStateAdapter<T, Id extends EntityId>(
     newEntities: readonly T[] | Record<Id, T>,
     state: R,
   ): void {
-    let deduplicatedEntities = {} as Record<Id, T>
     newEntities = ensureEntitiesArray(newEntities)
-    if (newEntities.length !== 0) {
-      for (const item of newEntities) {
-        const entityId = selectId(item)
-        // For multiple items with the same ID, we should keep the last one.
-        deduplicatedEntities[entityId] = item
-        delete (state.entities as Record<Id, T>)[entityId]
+
+    if (newEntities.length === 0) {
+      return
+    }
+
+    const stateEntities = state.entities as Record<Id, T>
+    const currentIds = getCurrent(state.ids as Id[])
+    const deduplicatedEntities = {} as Record<Id, T>
+    const replacedIds = new Set<Id>()
+
+    for (const item of newEntities) {
+      const entityId = selectId(item)
+      // For multiple items with the same ID, we should keep the last one.
+      deduplicatedEntities[entityId] = item
+    }
+    newEntities = ensureEntitiesArray(deduplicatedEntities)
+
+    for (const item of newEntities) {
+      const entityId = selectIdValue(item, selectId)
+      if (entityId in stateEntities) {
+        replacedIds.add(entityId)
       }
-      newEntities = ensureEntitiesArray(deduplicatedEntities)
-      mergeFunction(state, newEntities)
+      delete stateEntities[entityId]
+    }
+
+    for (const item of newEntities) {
+      stateEntities[selectId(item)] = item
+    }
+
+    if (currentIds.length === 0) {
+      state.ids = newEntities
+        .slice()
+        .sort(comparer)
+        .map((item) => selectId(item))
+      return
+    }
+
+    const newIds = currentIds.filter((id) => !replacedIds.has(id))
+    for (const item of newEntities) {
+      insertById(newIds, item, stateEntities)
+    }
+
+    if (!areArraysEqual(currentIds, newIds)) {
+      state.ids = newIds
     }
   }
 
@@ -127,7 +271,9 @@ export function createSortedStateAdapter<T, Id extends EntityId>(
     state: R,
   ): void {
     let appliedUpdates = false
-    let replacedIds = false
+    const dirtyIds = new Set<Id>()
+    const currentIds = getCurrent(state.ids as Id[])
+    const stateEntities = state.entities as Record<Id, T>
 
     // Pre-merge all updates that target the same entity ID so that later
     // changes always win for every field—including `id`.  Without this step,
@@ -138,7 +284,7 @@ export function createSortedStateAdapter<T, Id extends EntityId>(
     for (const update of updates) {
       // Only collect updates for entities that currently exist (same guard
       // used by the unsorted adapter).
-      if (update.id in (state.entities as Record<Id, T>)) {
+      if (update.id in stateEntities) {
         updatesPerEntity[update.id] = {
           id: update.id,
           changes: {
@@ -150,29 +296,54 @@ export function createSortedStateAdapter<T, Id extends EntityId>(
     }
 
     for (const update of Object.values(updatesPerEntity) as Update<T, Id>[]) {
-      const entity: T | undefined = (state.entities as Record<Id, T>)[update.id]
+      const entity: T | undefined = stateEntities[update.id]
       if (!entity) {
         continue
       }
 
       appliedUpdates = true
 
+      const previousEntity = { ...entity } as T
       Object.assign(entity, update.changes)
       const newId = selectId(entity)
 
       if (update.id !== newId) {
         // We do support the case where updates can change an item's ID.
-        // This makes things trickier - go ahead and swap the IDs in state now.
-        replacedIds = true
-        delete (state.entities as Record<Id, T>)[update.id]
-        const oldIndex = (state.ids as Id[]).indexOf(update.id)
-        state.ids[oldIndex] = newId
-        ;(state.entities as Record<Id, T>)[newId] = entity
+        // Moving the key also moves its insertion position to the end of
+        // `entities`, which may change where it belongs among tied entities.
+        dirtyIds.add(update.id)
+        dirtyIds.add(newId)
+        delete stateEntities[update.id]
+        stateEntities[newId] = entity
+      } else if (comparer(previousEntity, entity) !== 0) {
+        dirtyIds.add(newId)
       }
     }
 
-    if (appliedUpdates) {
-      mergeFunction(state, [], appliedUpdates, replacedIds)
+    if (!appliedUpdates || dirtyIds.size === 0) {
+      return
+    }
+
+    const idsToInsert = new Set<Id>()
+    for (const id of dirtyIds) {
+      if (id in stateEntities) {
+        idsToInsert.add(id)
+      }
+    }
+
+    if (idsToInsert.size === 0) {
+      return
+    }
+
+    const ranks = getInsertionRanks(stateEntities)
+    const newIds = currentIds.filter((id) => !dirtyIds.has(id))
+
+    for (const id of idsToInsert) {
+      insertById(newIds, stateEntities[id], stateEntities, ranks)
+    }
+
+    if (!areArraysEqual(currentIds, newIds)) {
+      state.ids = newIds
     }
   }
 
@@ -210,56 +381,6 @@ export function createSortedStateAdapter<T, Id extends EntityId>(
       return false
     }
     return true
-  }
-
-  function mergeFunction(
-    state: R,
-    addedItems: readonly T[],
-    appliedUpdates?: boolean,
-    replacedIds?: boolean,
-  ): void {
-    const currentEntities = getCurrent(state.entities)
-    const currentIds = getCurrent(state.ids as Id[])
-
-    const stateEntities = state.entities as Record<Id, T>
-
-    let ids: Iterable<Id> = currentIds
-    if (replacedIds) {
-      ids = new Set(currentIds)
-    }
-
-    let sortedEntities: T[] = []
-    for (const id of ids) {
-      const entity = currentEntities[id]
-      if (entity) {
-        sortedEntities.push(entity)
-      }
-    }
-    const wasPreviouslyEmpty = sortedEntities.length === 0
-
-    // Insert/overwrite all new/updated
-    for (const item of addedItems) {
-      stateEntities[selectId(item)] = item
-
-      if (!wasPreviouslyEmpty) {
-        // Binary search insertion generally requires fewer comparisons
-        insert(sortedEntities, item, comparer)
-      }
-    }
-
-    if (wasPreviouslyEmpty) {
-      // All we have is the incoming values, sort them
-      sortedEntities = addedItems.slice().sort(comparer)
-    } else if (appliedUpdates) {
-      // We should have a _mostly_-sorted array already
-      sortedEntities.sort(comparer)
-    }
-
-    const newSortedIds = sortedEntities.map(selectId)
-
-    if (!areArraysEqual(currentIds, newSortedIds)) {
-      state.ids = newSortedIds
-    }
   }
 
   return {
